@@ -1,0 +1,71 @@
+name: Build NightreignDuchessSkills
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COMMONLIB_COMMIT: ade595f0019b01995f92dc5806cebacbca4edb35
+  XMAKE_VERSION: 3.1.3
+  OUTPUT: build/windows/x64/releasedbg
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: 核对版本
+        shell: pwsh
+        run: |
+          $version = (Get-Content version.txt -Raw -Encoding UTF8).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or
+              !(Get-Content xmake.lua -Raw -Encoding UTF8).Contains('set_version("' + $version + '")') -or
+              !(Get-Content src/main.cpp -Raw -Encoding UTF8).Contains('kVersion = "' + $version + '"')) {
+            throw '工程版本、插件版本与 version.txt 不一致'
+          }
+
+      - name: 取固定版本的 CommonLibSSE-NG
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --filter=blob:none https://github.com/alandtse/CommonLibSSE-NG lib/commonlibsse-ng
+          git -C lib/commonlibsse-ng checkout --detach "$COMMONLIB_COMMIT"
+          git -C lib/commonlibsse-ng submodule update --init --recursive
+          test "$(git -C lib/commonlibsse-ng rev-parse HEAD)" = "$COMMONLIB_COMMIT"
+
+      - uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1
+        with:
+          xmake-version: ${{ env.XMAKE_VERSION }}
+
+      - name: 编译女爵主插件
+        shell: cmd
+        run: |
+          xmake f -y -p windows -a x64 -m releasedbg --skyrim_vr=n || exit /b 1
+          xmake -y || exit /b 1
+
+      - name: 核对主件名称、版本与 SKSE 导出
+        shell: pwsh
+        run: |
+          $dll = Get-Item -LiteralPath "$env:OUTPUT/NightreignDuchessSkills.dll"
+          $version = (Get-Content version.txt -Raw -Encoding UTF8).Trim() + '.0'
+          $file = $dll.VersionInfo
+          if ($file.FileDescription -cne 'Duchess - Restage and Finale' -or
+              $file.InternalName -cne $dll.BaseName -or $file.ProductName -cne $dll.BaseName -or
+              $file.FileVersion -cne $version -or $file.ProductVersion -cne $version) {
+            throw '主件属性与插件声明不一致'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $bin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (!$bin) { throw '未找到 dumpbin.exe' }
+          $symbols = & $bin /nologo /exports $dll.FullName
+          if ($LASTEXITCODE) { throw '无法读取 DLL 导出' }
+          foreach ($name in 'SKSEPlugin_Load','SKSEPlugin_Query','SKSEPlugin_Version') {
+            if (!($symbols -cmatch "\b$name\b")) { throw "缺少导出 $name" }
+          }
+          Write-Output "$env:GITHUB_SHA $version $((Get-FileHash $dll.FullName -Algorithm SHA256).Hash)"
